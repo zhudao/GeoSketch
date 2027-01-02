@@ -46,7 +46,7 @@ extension EditorModel {
                          : styleBinding(\.lineWidth, fallback: 1.5, action: "线宽", stroke: true)
         let value = Binding<Double>(get: { unit.display(width.wrappedValue) },
                                     set: { width.wrappedValue = unit.points($0) })
-        return (value, unit.display(axes ? 0.5...4 : 0...6), unit.display(0.25), unit.display(axes ? 0.25...20 : 0...20), unit)
+        return (value, unit.display(axes ? 0.5...4 : 0...6), unit.display(0.25), unit.display(axes ? 0.25...20 : CreationStyles.lineWidths), unit)
     }
 
     /// 修改样式时实际作用的对象：所选对象 + 所选多边形的边。
@@ -82,12 +82,24 @@ extension EditorModel {
         )
     }
 
+    /// 混选点和线时，点的外圈和空心设置只读写点，不污染线或多边形的样式。
+    func pointStyleBinding<T>(_ key: WritableKeyPath<Style, T>, fallback: T, action: String,
+                              coalesce: Bool = false) -> Binding<T> {
+        Binding(get: { [weak self] in
+            self?.selectedObjects.first { $0.kind == .point }?.style[keyPath: key] ?? fallback
+        }, set: { [weak self] value in
+            guard let self else { return }
+            let points = Set(self.selectedObjects.filter { $0.kind == .point }.map(\.id))
+            self.edit(points, action: action, coalesce: coalesce) { $0.style[keyPath: key] = value }
+        })
+    }
+
     // MARK: - 选择与移动
 
     func deleteSelection() {
         guard !selection.isEmpty else { return }
         // 删除多边形时连同它的边一起删除
-        var ids = selection
+        var ids = sketch.withImageLabels(selection)
         for o in selectedObjects where hasOwnEdges(o) { ids.formUnion(edges(ofPolygon: o.id)) }
         if prefs.deleteKeepsChildren {
             let g = geometry
@@ -114,6 +126,8 @@ extension EditorModel {
     }
 
     func nudge(by d: CGSize) {
+        holdingKey = true
+        defer { holdingKey = false }
         if freeTransform != nil { nudgeFreeTransform(by: Vec2(d.width, d.height) / sketch.view.scale); return }
         let handles = sketch.freeHandles(for: selection.filter { sketch[$0]?.locked == false })
         guard !handles.isEmpty else { return }
@@ -293,13 +307,20 @@ extension EditorModel {
 
     // MARK: - 图片与坐标轴
 
+    func setImageAngle(_ id: UUID, _ text: String) {
+        guard case .image(var s)? = sketch[id]?.definition, s.space == nil,
+              let e = try? ExprParser.parse(text), let v = try? e.evaluate(evalContext), v.isFinite else { return }
+        s.angle = v
+        perform("图片角度", group: "image-angle-\(id)") { $0.adjustPicture(id, to: s) }
+    }
+
     /// 图片宽度（保持比例）
     func setImageWidth(_ id: UUID, _ text: String) {
         guard case .image(var s)? = sketch[id]?.definition, let e = try? ExprParser.parse(text),
               let v = try? e.evaluate(evalContext), v.isFinite, v > 0 else { return }
         s.height *= v / s.width
         s.width = v
-        edit([id], action: "图片大小", coalesce: true) { $0.definition = .image(s) }
+        perform("图片大小", group: "image-size-\(id)") { $0.adjustPicture(id, to: s) }
     }
 
     /// 有没有跟着三维画板变的图
@@ -426,7 +447,7 @@ extension EditorModel {
                 if g.plotStyle == .cobweb {
                     // 原点的字放在左上，不压在 y = x 上
                     own.showOrigin = true
-                    let h = LatexRenderer.shared.item("O", size: 14, color: AxesPlan.numberColor).size.height
+                    let h = LatexRenderer.shared.item("O", size: own.size(.origin), color: AxesPlan.numberColor).size.height
                     own.originStyle.offset = Vec2(2, 8 + Double(h))
                 }
                 spec = own
@@ -480,6 +501,10 @@ extension EditorModel {
     /// 处理标注编辑器的结果
     func commitLabelEdit(_ req: LabelEditRequest, text: String, fontSize: Double) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let replacement = req.replacement {
+            applyReplacement(replacement, text: trimmed, size: fontSize)
+            return
+        }
         switch req.target {
         case .newText(let w):
             guard !trimmed.isEmpty else { return }

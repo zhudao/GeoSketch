@@ -17,6 +17,21 @@ import GeoKernel
         #expect(AppSettings.catalog.count == Set(AppSettings.catalog.map(\.key)).count)
     }
 
+    @Test func gridAndStylePreferences() throws {
+        let changes: [String: Any] = ["alignmentGrid": ["enabled": true, "visible": false, "spacing": 0.5] as [String: Any],
+                                      "creationStyles": ["point": ["hollow": true], "line": ["dash": "dashed"]] as [String: Any]]
+        _ = try call(["op": "settings.set", "changes": changes])
+        let v = SettingsStore.stored(p.defaults)
+        #expect(v.alignmentGrid == AlignmentGrid(enabled: true, visible: false, spacing: 0.5))
+        #expect(v.creationStyles.point?.hollow == true && v.creationStyles.line?.dash == .dashed)
+        let bad: [String: Any] = ["enabled": true, "visible": true, "spacing": 0]
+        #expect(message(["op": "settings.set", "changes": ["alignmentGrid": bad]]).contains("格距"))
+        #expect(message(["op": "settings.set", "changes": ["creationStyles": ["point": ["pointSize": -2]]]]).contains("点大小"))
+        #expect(p.settings.value == v)
+        _ = try call(["op": "settings.set", "reset": ["alignmentGrid", "creationStyles"]])
+        #expect(p.settings.value == AppSettings())
+    }
+
     @Test func settings() throws {
         let out = try call(["op": "settings.set", "changes": ["labelLines": true, "newBackground": "#FFF0E0", "snapStrength": 2, "relationKey": "shift"]])
         #expect((out["changed"] as! [[String: Any]]).count == 4)
@@ -55,12 +70,12 @@ import GeoKernel
         func why(_ r: [String: Any]) -> String { message(["op": "workspace.change", "action": "update", "workspace": "常用"].merging(r) { $1 }) }
         var w: ToolWorkspace { p.workspaces.state["builtin.common"]! }
         func cell(_ t: String) -> [String] { w.layout.flatMap(\.groups).first { $0.contains(t) } ?? [] }
-        try change(["group": ["线段", "直线", "射线"], "folded": true])
-        #expect(cell("line") == ["segment", "line", "ray", "fixedSegment"] && w.tools.contains("ray") && p.settings.value.toolbarFolded)
+        try change(["group": ["线段", "向量", "调和点 / 调和线"], "folded": true])
+        #expect(cell("vector") == ["segment", "vector", "harmonic", "line", "ray", "fixedSegment"] && w.tools.contains("harmonic") && p.settings.value.toolbarFolded)
         #expect(w.layout.map(\.name) == ToolWorkspace.common.layout.map(\.name))
-        try change(["ungroup": ["直线"]])
-        #expect(cell("line") == ["line"] && cell("segment") == ["segment", "ray", "fixedSegment"])
-        try change(["reset_layout": true, "remove": ["射线"], "folded": false])
+        try change(["ungroup": ["向量"]])
+        #expect(cell("vector") == ["vector"] && cell("segment") == ["segment", "harmonic", "line", "ray", "fixedSegment"])
+        try change(["reset_layout": true, "remove": ["调和点 / 调和线"], "folded": false])
         #expect(w == .common && !p.settings.value.toolbarFolded)
         try change(["sections": [["name": "圆和线", "groups": [["circle", "circle3"], "线段", ["直线"]]], ["name": "曲线", "groups": [["function", "tangent"]]]]])
         #expect(w.sections?.map(\.name) == ["圆和线", "曲线"] && w.sections?[1].id == "s2")
@@ -135,8 +150,40 @@ import GeoKernel
         #expect(message(["op": "workspace.change", "action": "x"]).contains("action"))
         _ = try call(["op": "workspace.change", "action": "restore"])
         #expect(p.workspaces.state["builtin.common"] == .common)
-        for x in p.workspaces.all.dropLast() { _ = try call(["op": "workspace.change", "action": "delete", "workspace": x.id]) }
-        #expect(message(["op": "workspace.change", "action": "delete", "workspace": p.workspaces.all[0].id]).contains("至少要留"))
+        for x in p.workspaces.all where x.fixedSections == 0 { _ = try call(["op": "workspace.change", "action": "delete", "workspace": x.id]) }
+        #expect(p.workspaces.all == [.standard])
+        #expect(message(["op": "workspace.change", "action": "delete", "workspace": "标准模式"]).contains("固定"))
+    }
+
+    @Test func standardModeRules() throws {
+        let base = ToolWorkspace.standard
+        func request(_ args: [String: Any]) -> [String: Any] {
+            ["op": "workspace.change", "action": "update", "workspace": "标准"].merging(args) { $1 }
+        }
+        let failure = "标准模式上面的部分是固定的，不能改。可以在“自选”里加减工具，或者先用 create 另建一套再改"
+        for args: [String: Any] in [
+            ["name": "换名字"], ["action": "delete"], ["remove": ["点"], "add": ["grid"]], ["tools": ["slider"]],
+            ["group": ["slider", "circle"]], ["ungroup": ["fixedSegment"]],
+            ["sections": [[String: Any]]()],
+            ["sections": [["name": "作图和曲线", "groups": [["point"]]]]],
+            ["sections": [["name": "自选", "groups": [["point", "custom"]]]]],
+        ] { #expect(message(request(args)) == failure) }
+        #expect(p.workspaces.state[base.id] == base)
+        _ = try call(request(["add": ["grid", "frame"], "remove": ["locus"], "use": true]))
+        #expect(p.workspaces.currentID == base.id)
+        #expect(p.workspaces.current.layout.last?.groups == [["slider"], ["custom"], ["grid"], ["frame"]])
+        _ = try call(request(["group": ["grid", "frame"]]))
+        #expect(p.workspaces.current.layout.last?.groups.last == ["grid", "frame"])
+        let sections = base.layout.prefix(2).map { ["name": $0.name, "groups": $0.groups] as [String: Any] }
+        _ = try call(request(["sections": sections + [["name": "自选", "groups": [["frame"], ["grid"]]]]]))
+        #expect(p.workspaces.current.layout.last?.groups == [["frame"], ["grid"]])
+        let out = try call(request(["sections": [["name": "自选", "groups": [[String]]()]]]))
+        let items = try #require(out["workspaces"] as? [[String: Any]])
+        let standard = try #require(items.first { $0["id"] as? String == base.id })
+        #expect(standard["fixed"] as? [String] == base.layout.prefix(2).flatMap(\.tools))
+        #expect(p.workspaces.current.layout.last?.groups == [])
+        _ = try call(request(["action": "restore"]))
+        #expect(p.workspaces.current == base)
     }
 
     @Test func shortcuts() throws {

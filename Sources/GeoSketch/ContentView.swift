@@ -10,6 +10,15 @@ struct ContentView: View {
     @State private var showInspector = SettingsStore.shared.value.showInspector
     @State private var inspectorTab = 0
     @State private var page: SidePage?
+    /// “全部工具”面板
+    @State private var showsAllTools = false
+    @ObservedObject private var panels = BoardPanels.shared
+    @ObservedObject private var workspaces = WorkspaceStore.shared
+    /// 工具栏右边、右侧栏左边这一块多宽
+    @State private var room: CGFloat = 10_000
+    /// 打开输入区时地方不够，替用户收起了右侧栏；关掉输入区再放回来
+    @State private var tucked = false
+    @StateObject private var guide: Guide
     @StateObject private var assistant = Assistant()
     @ObservedObject private var settings = SettingsStore.shared
     /// 打开 GeoGebra 文件后，没导入好的对象列在这里弹出
@@ -23,6 +32,10 @@ struct ContentView: View {
             showInspector = true
             page = p
         }
+    }
+
+    private func toggleInspector() {
+        if panels.bare { panels.toggleBare(); showInspector = true } else { showInspector.toggle() }
     }
 
     /// 打开说明页，入门展开在最上面
@@ -44,11 +57,49 @@ struct ContentView: View {
         }
     }
 
+    private var exportMenu: some View {
+        Menu {
+            Toggle("黑白（打印用）", isOn: $settings.value.exportBlack)
+            Divider()
+            Button("导出 PDF…") { Exporter.exportPDF(editor) }
+            Button("导出 PNG…") { Exporter.exportPNG(editor) }
+            Button("导出 SVG…") { Exporter.exportSVG(editor) }
+            Button("导出 WSD（EduEditer）…") { Exporter.exportWSD(editor) }
+            Divider()
+            Button("拷贝为 PDF") { Exporter.copyToPasteboard(editor) }
+            Button("拷贝为 SVG") { Exporter.copySVG(editor) }
+            Divider()
+            Button("导出 TikZ…") { editor.activeSheet = .tikz }
+            Button("导出动画（MP4 / GIF）…") { editor.activeSheet = .recordVideo }
+            PluginMenuItems(editor: editor, exportsOnly: true)
+        } label: { Text("导出") }
+        .menuStyle(.button).buttonStyle(.borderedProminent).menuIndicator(.hidden)
+        .help("导出、拷贝成图片、TikZ、WSD、动画")
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button(editor.showMotionConsole ? "隐藏运动控制台" : "运动控制台" + hint(.motionConsole)) { editor.showMotionConsole.toggle() }
+            Button("模板…") { page = nil; inspectorTab = 1; showInspector = true }
+            Divider()
+            Button("说明" + hint(.help)) { page = .help; showInspector = true }
+            Button("新手引导") { guide.start() }
+            Divider()
+            Button("设置…") { SettingsWindow.show() }
+        } label: { Label("更多", systemImage: "ellipsis") }
+        .menuIndicator(.hidden).help("运动、模板、说明、设置")
+    }
+
     private func hint(_ c: EditorCommand) -> String { ShortcutStore.shared.combo(c).map { "（\($0.display)）" } ?? "" }
 
-    init(document: SketchDocument) {
+    init(document: SketchDocument, guide: Guide? = nil) {
+        _guide = StateObject(wrappedValue: guide ?? Guide())
         self.document = document
-        _editor = StateObject(wrappedValue: EditorModel(document: document))
+        _editor = StateObject(wrappedValue: {
+            let e = EditorModel(document: document)
+            e.inputArea = InputArea(e)
+            return e
+        }())
     }
 
     /// 定角弹窗是浮动面板，其余弹窗照旧是模态 sheet
@@ -59,100 +110,104 @@ struct ContentView: View {
         )
     }
 
-    var body: some View {
-        HStack(spacing: 0) {
-            ToolPalette(editor: editor)
-            Divider()
-            if editor.showsProblem { ProblemPanel(host: editor, importWord: { editor.importWord() }) }
-            VStack(spacing: 0) {
-                if let tid = document.sketch.templateID {
-                    TemplateEditBanner(editor: editor, document: document, templateID: tid)
-                }
-                ZStack(alignment: .bottom) {
-                    CanvasRepresentable(editor: editor)
-                        .overlay(alignment: .top) { FreeTransformBar(editor: editor) }
-                        .overlay(alignment: .top) { if editor.freeTransform == nil { UpdateBanner() } }
-                        .overlay(alignment: .topTrailing) {
-                            if let prompt = editor.floatingAnglePrompt {
-                                FloatingPromptCard { ValuePromptSheet(editor: editor, prompt: prompt) }
-                            }
-                        }
-                    VStack(spacing: 0) {
-                        if editor.showMotionConsole {
-                            MotionConsole(editor: editor)
-                                .padding(.horizontal, 10)
-                                .padding(.bottom, 6)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-                        StatusBar(editor: editor, status: editor.status)
-                    }
-                    .animation(.easeOut(duration: 0.15), value: editor.showMotionConsole)
-                }
-                if let input = editor.curveInput {
-                    Divider()
-                    CurveInputPanel(editor: editor, editing: editor.editingCurve)
-                        .id(input.id)
-                        .transition(.move(edge: .bottom))
-                }
+    /// 画布和盖在上面的东西，底下是状态栏
+    private var canvasColumn: some View {
+        VStack(spacing: 0) {
+            if let tid = document.sketch.templateID {
+                TemplateEditBanner(editor: editor, document: document, templateID: tid)
             }
-            .sheet(item: modalSheet) { sheet in
-                switch sheet {
-                case .solid(let p): SolidPickerSheet(editor: editor, at: p)
-                case .slider(let p): SliderSheet(editor: editor, at: p)
-                case .transformParam(let r, let src, let c):
-                    TransformParamSheet(editor: editor, rotate: r, sources: src, center: c)
-                case .matrix(let src): MatrixSheet(editor: editor, sources: src)
-                case .tikz: TikZSheet(editor: editor)
-                case .valuePrompt(let v): ValuePromptSheet(editor: editor, prompt: v)
-                case .divide(let t): DivideSheet(editor: editor, target: t)
-                case .iteration: IterationSheet(editor: editor)
-                case .region(let u, let l): RegionSheet(editor: editor, upper: u, lower: l)
-                case .triangleCenters(let a, let b, let c): TriangleCenterSheet(editor: editor, a: a, b: b, c: c)
-                case .feedback: FeedbackSheet(sketch: editor.sketch)
-                case .recordVideo: RecordVideoSheet(editor: editor)
-                case .plugin(let c, let f): PluginRunSheet(editor: editor, command: c, file: f)
-                case .pluginCode(let c): PluginCodeSheet(editor: editor, command: c)
+            ZStack(alignment: .bottom) {
+                CanvasRepresentable(editor: editor)
+                    .overlay { if guide.step == nil { BlankHint(editor: editor) } }
+                    .guideAnchor("canvas")
+                    .overlay(alignment: .topLeading) { FloatTools(editor: editor) }
+                    .overlay(alignment: .top) { FreeTransformBar(editor: editor) }
+                    .overlay(alignment: .top) { BareHint() }
+                    .overlay(alignment: .top) { if workspaces.managing { ManageBar(space: false) { editor.status.message = $0 } } }
+                    .overlay(alignment: .top) { if editor.freeTransform == nil { UpdateBanner() } }
+                    .overlay(alignment: .topTrailing) {
+                        if let prompt = editor.floatingAnglePrompt {
+                            FloatingPromptCard { ValuePromptSheet(editor: editor, prompt: prompt) }
+                        }
+                    }
+                VStack(spacing: 0) {
+                    if editor.showMotionConsole {
+                        MotionConsole(editor: editor)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 6)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    if !panels.bare { StatusBar(editor: editor, status: editor.status) }
+                }
+                .animation(.easeOut(duration: 0.15), value: editor.showMotionConsole)
+            }
+        }
+    }
+
+    /// 工具栏、输入区、画布一排
+    private var mainRow: some View {
+        HStack(spacing: 0) {
+            if !panels.bare { ToolPalette(editor: editor, showsAll: $showsAllTools).equatable(); Divider() }
+            HStack(spacing: 0) {
+                if !panels.bare, let area = editor.inputArea, area.isOpen { InputAreaView(editor: editor, area: area, room: room); Divider() }
+                if editor.showsProblem { ProblemPanel(host: editor, importWord: { editor.importWord() }) }
+                canvasColumn
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { room = $0 }
+            .overlay(alignment: .bottomLeading) {
+                if showsAllTools, !panels.bare {
+                    ZStack(alignment: .bottomLeading) {
+                        // 点面板外面收起
+                        if !workspaces.managing { Color.clear.contentShape(Rectangle()).onTapGesture { showsAllTools = false } }
+                        ToolPanel(editor: editor, isOpen: $showsAllTools, focuses: !guide.showsPanel).frame(maxHeight: 640, alignment: .bottom).padding(8).padding(.top, workspaces.managing ? 52 : 0)
+                    }
                 }
             }
         }
+    }
+
+    /// 加上各种弹窗
+    private var board: some View {
+        mainRow
+        .sheet(item: modalSheet) { sheet in
+            switch sheet {
+            case .solid(let p): SolidPickerSheet(editor: editor, at: p)
+            case .slider(let p): SliderSheet(editor: editor, at: p)
+            case .transformParam(let r, let src, let c):
+                TransformParamSheet(editor: editor, rotate: r, sources: src, center: c)
+            case .matrix(let src): MatrixSheet(editor: editor, sources: src)
+            case .tikz: TikZSheet(editor: editor)
+            case .valuePrompt(let v): ValuePromptSheet(editor: editor, prompt: v)
+            case .divide(let t): DivideSheet(editor: editor, target: t)
+            case .iteration: IterationSheet(editor: editor)
+            case .region(let u, let l): RegionSheet(editor: editor, upper: u, lower: l)
+            case .triangleCenters(let a, let b, let c): TriangleCenterSheet(editor: editor, a: a, b: b, c: c)
+            case .feedback: FeedbackSheet(sketch: editor.sketch)
+            case .recordVideo: RecordVideoSheet(editor: editor)
+            case .plugin(let c, let f): PluginRunSheet(editor: editor, command: c, file: f)
+            case .pluginCode(let c): PluginCodeSheet(editor: editor, command: c)
+            }
+        }
+    }
+
+    /// 加上右侧栏、顶栏按钮
+    private var chrome: some View {
+        board
         .onChange(of: settings.value.showInspector) { _, v in showInspector = v }   // 设置里、MCP 改了马上生效
-        .inspector(isPresented: $showInspector) {
+        .inspector(isPresented: Binding(get: { showInspector && !panels.bare }, set: { if !panels.bare { showInspector = $0 } })) {
             InspectorView(editor: editor, assistant: assistant, tab: $inspectorTab, page: $page)
                 .inspectorColumnWidth(min: 250, ideal: 280, max: 420)
         }
+        .overlayPreferenceValue(GuideAnchors.self) { GuideOverlay(guide: guide, anchors: $0) }
         .toolbar {
-            // 显示哪些在 设置 → 常规 里选；藏起来的功能菜单里都有
+            // 常用的几个，其余在“更多”里；设置 → 常规 里可以把收起来的单独放出来
             ToolbarItemGroup {
+                Button { if editor.inputArea?.undoTyping() != true { undoManager?.undo() } } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
+                    .disabled(undoManager?.canUndo != true && editor.inputArea?.draft == nil).help("撤销（⌘Z）")
+                Button { undoManager?.redo() } label: { Label("重做", systemImage: "arrow.uturn.forward") }
+                    .disabled(undoManager?.canRedo != true).help("重做（⇧⌘Z）")
                 if ProblemFeature.on {
                     Button { editor.toggleProblem() } label: { Label("题目", systemImage: "doc.plaintext") }.help("题目栏：把题目放在图旁边")
-                }
-                if settings.value.toolbarAssistant {
-                    Button { toggle(.assistant) } label: { Label("AI 助手", systemImage: "sparkles") }
-                        .help("AI 助手：用一句话作图、改图" + hint(.assistant))
-                }
-                if settings.value.toolbarAxes {
-                    Button { editor.run(.toggleAxes) } label: {
-                        Label("坐标系", icon: editor.hasVisibleAxes ? .axes : .axesOff)
-                    }
-                    .help(editor.hasVisibleAxes ? "隐藏坐标系" : editor.sketch.objects.contains { $0.kind == .axes } ? "显示坐标系" : "插入坐标系")
-                }
-                if settings.value.toolbarExport {
-                    Menu {
-                        Button("导出 PDF…") { Exporter.exportPDF(editor) }
-                        Button("导出 PNG…") { Exporter.exportPNG(editor) }
-                        Button("导出 SVG…") { Exporter.exportSVG(editor) }
-                        Button("导出 WSD（EduEditer）…") { Exporter.exportWSD(editor) }
-                        Divider()
-                        Button("拷贝为 PDF") { Exporter.copyToPasteboard(editor) }
-                        Button("拷贝为 SVG") { Exporter.copySVG(editor) }
-                        Divider()
-                        Button("导出 TikZ…") { editor.activeSheet = .tikz }
-                        Button("导出动画（MP4 / GIF）…") { editor.activeSheet = .recordVideo }
-                        PluginMenuItems(editor: editor, exportsOnly: true)
-                    } label: {
-                        Label("导出", systemImage: "square.and.arrow.up")
-                    }
-                    .menuIndicator(.hidden)
                 }
                 if settings.value.toolbarMotion {
                     Button { editor.showMotionConsole.toggle() } label: {
@@ -160,20 +215,50 @@ struct ContentView: View {
                     }
                     .help("运动控制台：播放、暂停动画，调快慢和方向" + hint(.motionConsole))
                 }
+                StyleMenu(editor: editor)
+                if settings.value.toolbarAssistant {
+                    Button { toggle(.assistant) } label: { Label("AI 助手", systemImage: "sparkles") }
+                        .help("AI 助手：用一句话作图、改图" + hint(.assistant))
+                }
+                if settings.value.toolbarExport { exportMenu }
                 if settings.value.toolbarHelp {
                     Button { toggle(.help) } label: { Label("说明", systemImage: "questionmark.circle") }
                         .help("工具和功能的使用说明" + hint(.help))
                 }
+                moreMenu
                 if settings.value.toolbarInspector {
-                    Button { showInspector.toggle() } label: { Label("检查器", systemImage: "sidebar.right") }
-                        .help("显示 / 隐藏检查器" + hint(.toggleInspector))
+                    Button(action: toggleInspector) { Label("右侧栏", systemImage: "sidebar.right") }
+                        .help("显示 / 隐藏右侧栏" + hint(.toggleInspector))
                 }
             }
         }
+        .onChange(of: editor.inputArea?.isOpen) { _, open in
+            if open == true {
+                if panels.bare { panels.toggleBare() }
+                guard showInspector, room - panels.value.input < BoardPanels.cozy else { return }
+                showInspector = false
+                tucked = true
+            } else if tucked {
+                tucked = false
+                showInspector = true
+            }
+        }
+        .onChange(of: showInspector) { _, on in if on { tucked = false; if panels.bare { panels.toggleBare() } } }
+    }
+
+    var body: some View {
+        chrome
+        // 管理工具栏时“全部工具”一直开着，从里面拖
+        .onChange(of: workspaces.managing) { _, on in if on, panels.bare { panels.toggleBare() }; showsAllTools = on }
         .onChange(of: editor.helpRequest) { _, _ in toggle(.help) }
         .onChange(of: editor.assistantRequest) { _, _ in toggle(.assistant) }
-        .onChange(of: editor.inspectorRequest) { _, _ in showInspector.toggle() }
+        .onChange(of: editor.revealProperties) { _, _ in page = nil; inspectorTab = 0; showInspector = true }
+        .onChange(of: editor.inspectorRequest) { _, _ in toggleInspector() }
         .onChange(of: editor.introRequest) { _, _ in showIntro() }
+        .onChange(of: editor.guideRequest) { _, _ in guide.start() }
+        .onDisappear { guide.end() }
+        .onChange(of: guide.showsPanel) { _, on in showsAllTools = on }
+        .sheet(item: $editor.pictureSession) { PictureEditorSheet(owner: editor, session: $0) }
         .sheet(item: $editor.editRequest) { req in
             LabelEditorSheet(editor: editor, request: req)
         }
@@ -183,6 +268,7 @@ struct ContentView: View {
             editor.undoManager = undoManager
             editor.openBoard = { s in newDocument { SketchDocument(sketch: s) } }
             EditorModel.current = editor
+            StyleNavigation.shared.open = { SettingsWindow.show(.styles) }
             editor.refreshFollowing = { [weak editor] in if let editor { SceneLinks.shared.refresh(editor) } }
             editor.openSpaceScene = { s in BoardTabs.openFilled { newDocument { SketchDocument.space([s]) } } }
             editor.openSpaceFigure = { [weak editor] id in
@@ -195,15 +281,44 @@ struct ContentView: View {
             showImportReport()
             // 设了“打开文件时自动播放”的动画（等画布量好大小再开始：直线上的点按画面范围动）
             DispatchQueue.main.async { editor.startAutoplay() }
-            // 第一次打开 GeoSketch：右侧显示入门，只这一次
             let d = UserDefaults.standard
-            if !d.bool(forKey: HelpTopic.introShownKey) {
-                d.set(true, forKey: HelpTopic.introShownKey)
-                showIntro()
+            // 新用户、刚升级上来的：走一遍新引导，看过就不再来；老用户先问要不要换成新的工作区
+            if GuideStep.pending(d) {
+                let asks = GuideStep.asks(d)
+                GuideStep.markShown(d)
+                if !d.bool(forKey: HelpTopic.introShownKey) {
+                    d.set(true, forKey: HelpTopic.introShownKey)
+                    settings.save()
+                }
+                guide.start(asks: asks)
             }
         }
         .onChange(of: undoManager) { _, new in editor.undoManager = new }
         .importNotice($importNotice)
+    }
+}
+
+/// 文档每次变化（拖动、缩放时每一帧），DocumentGroup 都会重新生成一遍 ContentView。
+/// 同一个文档就不用跟着重建：里面该刷新的由 editor 通知。用的地方要写 .equatable()
+extension ContentView: Equatable {
+    nonisolated static func == (a: ContentView, b: ContentView) -> Bool { a.document === b.document }
+}
+
+/// 空白画板上的一句话；开始画了就没有，不挡鼠标，导出里也没有
+private struct BlankHint: View {
+    @ObservedObject var editor: EditorModel
+
+    var body: some View {
+        if editor.sketch.objects.isEmpty, editor.tool == .select, editor.inputArea?.draft == nil {
+            let b = editor.sketch.background
+            VStack(spacing: 8) {
+                Text("选个工具开始画").font(.system(size: 17, weight: .semibold))
+                Text("或者点左上角的“输入”写函数、方程").font(.system(size: 13)).opacity(0.7)
+            }
+            // 画布的底色由画板定，不跟着深色模式变
+            .foregroundStyle(b.r * 0.3 + b.g * 0.6 + b.b * 0.1 > 0.5 ? Color.black.opacity(0.75) : Color.white.opacity(0.85))
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
     }
 }
 
@@ -350,6 +465,7 @@ struct NewSpaceBoardButton: View {
 }
 
 struct EditorCommands: Commands {
+    @ObservedObject private var panels = BoardPanels.shared
     @FocusedObject var editor: EditorModel?
     /// 前面的窗口是三维画板时：缩放、标准视图、坐标轴、AI 助手几项归它
     @FocusedObject var space: SpaceEditorModel?
@@ -376,6 +492,22 @@ struct EditorCommands: Commands {
         .disabled(editor == nil && space == nil)
     }
 
+    /// “构造”“变换”菜单：图标、名字、快捷键，选了就换成那个工具
+    @ViewBuilder
+    private func toolItems(_ menu: (title: String, groups: [[Tool]])) -> some View {
+        Toggle("展开成浮窗", isOn: Binding(get: { panels.isOpen(menu.title) }, set: { _ in panels.toggle(menu.title) })).disabled(editor == nil)
+        ForEach(Array(menu.groups.enumerated()), id: \.offset) { _, g in
+            Divider()
+            ForEach(g) { t in
+                let combo = shortcuts.combo(t), key = combo?.menuShortcut
+                Button { editor?.use(t) } label: {
+                    Label { Text(t.menuName + (key == nil ? combo.map { "（\($0.display)）" } ?? "" : "")) } icon: { if let i = ToolMenuIcon.image(t) { Image(nsImage: i) } }
+                }
+                .labelStyle(.titleAndIcon).keyboardShortcut(key).disabled(editor == nil)
+            }
+        }
+    }
+
     private func free(_ c: KeyCombo) -> KeyboardShortcut? { shortcuts.action(for: c) == nil ? c.menuShortcut : nil }
 
     var body: some Commands {
@@ -395,8 +527,38 @@ struct EditorCommands: Commands {
         }
         CommandGroup(after: .pasteboard) {
             Divider()
-            item(.clearInk)
-                .disabled(editor?.hasInk != true)
+            Menu("选择") {
+                item(.selectParents)
+                item(.selectChildren)
+                item(.selectSameKind)
+                item(.selectAllPoints)
+                item(.invertSelection)
+            }
+            Menu("隐藏和显示") {
+                item(.hideSelection)
+                item(.hideAllPoints)
+                item(.showAllHidden)
+            }
+            Menu("标签") {
+                item(.toggleLabels)
+                item(.showPointLabels)
+                item(.hideAllLabels)
+                item(.resetLabels)
+            }
+            Divider()
+            Group {
+                item(.toggleLock)
+                item(.markCenters)
+                item(.divide)
+                item(.fillHoles)
+                item(.fillCommon)
+                item(.clearInk).disabled(editor?.hasInk != true)
+            }
+            Divider()
+            Button("设置快捷键…") { SettingsWindow.show(.shortcuts) }
+        }
+        CommandGroup(after: .saveItem) {
+            Button("画板改名…") { BoardTabs.askName(NSApp.keyWindow) }.disabled(editor == nil && space == nil)
         }
         CommandGroup(after: .importExport) {
             if let space {
@@ -404,6 +566,7 @@ struct EditorCommands: Commands {
                 Divider()
             }
             item(.insertImage)
+            Toggle("导出成黑白", isOn: Binding(get: { SettingsStore.shared.value.exportBlack }, set: { SettingsStore.shared.value.exportBlack = $0 }))
             item(.exportPDF)
             item(.exportPNG)
             item(.exportSVG)
@@ -413,38 +576,9 @@ struct EditorCommands: Commands {
             item(.exportTikZ)
             item(.exportVideo)
         }
-        CommandMenu("操作") {
-            item(.hideSelection)
-            item(.hideAllPoints)
-            item(.showAllHidden)
-            Divider()
-            item(.toggleLabels)
-            item(.showPointLabels)
-            item(.hideAllLabels)
-            item(.resetLabels)
-            Divider()
-            item(.selectParents)
-            item(.selectChildren)
-            item(.selectSameKind)
-            item(.selectAllPoints)
-            item(.invertSelection)
-            Divider()
-            item(.toggleLock)
-            item(.markCenters)
-            item(.divide)
-            item(.fillHoles)
-            item(.fillCommon)
-            Menu("变换") {
-                ForEach(Tool.allCases.filter { $0.isTransform || $0 == .iterate || $0 == .freeTransform }) { t in
-                    let combo = shortcuts.combo(t), key = combo?.menuShortcut
-                    Button(t.title + (key == nil ? combo.map { "（\($0.display)）" } ?? "" : "")) { editor?.run(.tool(t)) }.keyboardShortcut(key)
-                }
-            }
-            .disabled(editor == nil)
-            Divider()
-            Button("设置快捷键…") { SettingsWindow.show(.shortcuts) }
-        }
         Group {   // 一处最多写十组菜单
+            CommandMenu(Tool.menus[0].title) { toolItems(Tool.menus[0]) }
+            CommandMenu(Tool.menus[1].title) { toolItems(Tool.menus[1]) }
             CommandMenu("插件") {
                 PluginMenuItems(editor: editor)
                 Divider()
@@ -457,6 +591,8 @@ struct EditorCommands: Commands {
             }
         }
         CommandGroup(replacing: .help) {
+            Button("新手引导") { editor?.guideRequest += 1 }
+                .disabled(editor == nil)
             Button("入门") { editor?.introRequest += 1 }
                 .disabled(editor == nil)
             item(.help)
@@ -469,6 +605,8 @@ struct EditorCommands: Commands {
             viewItem(.zoomOut)
             viewItem(.standardView)
             viewItem(.zoomFit)
+            Button("管理工具栏…") { WorkspaceStore.shared.beginManaging() }.disabled(editor == nil && space == nil)
+            viewItem(.canvasOnly, title: panels.bare ? "退出“只看画布”" : nil)
             viewItem(.assistant)
             item(.toggleInspector)
             item(.motionConsole, title: editor?.showMotionConsole == true ? "隐藏运动控制台" : "显示运动控制台")

@@ -72,8 +72,66 @@ static class Tests
         finally { SharedStore.Changed -= hear; SharedStore.Folder = old; SharedStore.Forget(); if (Directory.Exists(dir)) Directory.Delete(dir, true); }
     }
 
+    /// 新画板起名：“图纸 1”“图纸 2”…，跳过已占用的，保留已有文件名和自定义名字
+    static void BoardNameTests()
+    {
+        Check(BoardNames.Free(Array.Empty<string>()) == "图纸 1", "新画板起名：空列表取 1 号");
+        Check(BoardNames.Free(new[] { "图纸 1", "图纸 3" }) == "图纸 2", "新画板起名：中间有空号补最小空号");
+        Check(BoardNames.Free(new[] { "图纸 2", "图纸 3" }) == "图纸 1", "新画板起名：缺 1 号补 1 号");
+        Check(BoardNames.Free(new[] { "图纸 1", "圆的切线", "未命名" }) == "图纸 2", "新画板起名：忽略改过名和未命名");
+        Check(BoardNames.Free(new[] { "图纸 1", "图纸 1", "图纸 2" }) == "图纸 3", "新画板起名：重复名字不乱跳");
+        Check(BoardNames.Pick(null, null, new[] { "图纸 1" }) == "图纸 2", "新建空白画板：分配下一个空号");
+        Check(BoardNames.Pick("", "未命名", new[] { "图纸 1", "图纸 3" }) == "图纸 2", "新建未命名三维/放过来的画板：分配空号");
+        Check(BoardNames.Pick("", "第 1 题", new[] { "图纸 1" }) == "第 1 题", "无路径但已有名字：保留原名");
+        Check(BoardNames.Pick("", "正方体.ggb", new[] { "图纸 1" }) == "正方体", "打开 .ggb：保留原名并去掉后缀");
+        Check(BoardNames.Pick(@"C:\a\图纸 2.geosketch", "图纸 2.geosketch", new[] { "图纸 1" }) == "图纸 2", "打开已存文件：保留文件名");
+        Check(BoardNames.Pick(@"C:\a\未命名.geosketch", "未命名.geosketch", new[] { "图纸 1" }) == "未命名", "已存文件恰好叫“未命名”：不改名");
+        Check(BoardNames.NeedsName("", "") && BoardNames.NeedsName("", "未命名") && !BoardNames.NeedsName("", "正方体.ggb") && !BoardNames.NeedsName(@"C:\a\未命名.geosketch", "未命名.geosketch"), "NeedsName 边界");
+    }
+
+    /// 标签栏：标签放不下时滚动，当前这张和 ＋ 总能看到、点到
+    static void CaptionTests()
+    {
+        foreach (var scale in new[] { 1.0, 1.25, 1.5, 2.0, 2.25 })
+        {
+            int w = Caption.Px(1000, scale), edge = Caption.Px(Caption.Edge, scale), b = 3 * Caption.Px(Caption.Button, scale);
+            Check(Caption.EdgeAt(0, 0, w, scale, false) == Caption.TopLeft && Caption.EdgeAt(w / 2, edge - 1, w, scale, false) == Caption.Top && Caption.EdgeAt(w - 1, 0, w, scale, false) == Caption.TopRight
+                  && Caption.EdgeAt(w / 2, edge, w, scale, false) == 0 && Caption.EdgeAt(w / 2, -1, w, scale, false) == 0 && Caption.EdgeAt(w - 1, 0, w, scale, true) == 0, "上边能拉、最大化时不能：缩放 " + scale);
+            var codes = Enumerable.Range(0, b).Select(x => Caption.ButtonAt(x, b)).ToArray();
+            Check(codes.Count(c => c == Caption.Min) == b / 3 && codes.Count(c => c == Caption.Max) == b / 3 && codes[0] == Caption.Min && codes[b - 1] == Caption.Close && codes.All(Caption.IsButton), "三个窗口按钮一样宽：缩放 " + scale);
+        }
+        // 网页给按钮留的地方、顶栏的高要和这边一致
+        var css = File.ReadAllText(Path.Combine(Root(), "web/site/style.css"));
+        var m = System.Text.RegularExpressions.Regex.Match(css, @"\.desk header\{height:(\d+)px;margin-bottom:34px;padding:0 (\d+)px");
+        Check(m.Success && double.Parse(m.Groups[1].Value) == Caption.Header && double.Parse(m.Groups[2].Value) >= 3 * Caption.Button, "网页顶栏和窗口按钮对得上：" + m.Value);
+    }
+    /// 画图指令：内核写几个数，Windows 的 MCP（Painter.cs）就要读几个数。对不上时后面全部读错，图画不出来
+    static void OpsTests()
+    {
+        string read(string f) => File.ReadAllText(Path.Combine(Root(), f));
+        var kernel = read("web/Shims/AppKit/Graphics.swift"); var painter = read("windows/Painter.cs");
+        foreach (var (name, op) in new[] { ("math", 21), ("text", 22), ("image", 23) })
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(kernel, @"ops \+= \[Op\." + name + @",((?:[^\[\]])*)\]");
+            // 括号里的逗号不算
+            var list = m.Groups[1].Value; while (System.Text.RegularExpressions.Regex.IsMatch(list, @"\([^()]*\)")) list = System.Text.RegularExpressions.Regex.Replace(list, @"\([^()]*\)", "");
+            var p = System.Text.RegularExpressions.Regex.Match(painter, @"((?:case \d+: )+)return (\d+);".Replace("(?:case \\d+: )+", @"(?:case \d+: )*case " + op + @": (?:case \d+: )*"));
+            Check(m.Success && p.Success && list.Split(',').Length == int.Parse(p.Groups[2].Value), "画图指令 " + name + " 的长短两边一致：" + list.Split(',').Length + " / " + p.Groups[2].Value);
+        }
+    }
+    /// 工程根目录：从程序所在的地方往上找
+    static string Root()
+    {
+        var d = new DirectoryInfo(AppContext.BaseDirectory);
+        while (d != null && !File.Exists(Path.Combine(d.FullName, "web/site/style.css"))) d = d.Parent;
+        return d?.FullName ?? ".";
+    }
+
     static int Main(string[] args)
     {
+        BoardNameTests();
+        CaptionTests();
+        OpsTests();
         SvgTests(args.Length > 2 ? args[2] : null);
         WsdDashTests();
         WsdAxesTests();

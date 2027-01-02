@@ -13,8 +13,32 @@ extension EditorModel {
             .map { (sketch[$0.key]?.style.color ?? .blue, $0.value) }
     }
 
+    /// 仅画在编辑层。缩得很小时按整倍数抽稀显示，保留实际格距和原点。
+    private func drawAlignmentGrid(in ctx: CGContext) {
+        let grid = prefs.alignmentGrid, vp = viewport
+        let pixels = grid.spacing * vp.scale
+        guard grid.enabled, grid.visible, pixels.isFinite, pixels > 0 else { return }
+        let step = pixels * max(1, (8 / pixels).rounded(.up))
+        let origin = vp.toScreen(.zero)
+        ctx.saveGState()
+        ctx.setStrokeColor(SketchRenderer.accent.withAlpha(0.16))
+        ctx.setLineWidth(0.7)
+        for x in stride(from: origin.x.truncatingRemainder(dividingBy: step), through: vp.size.width, by: step) {
+            ctx.move(to: CGPoint(x: x, y: 0))
+            ctx.addLine(to: CGPoint(x: x, y: vp.size.height))
+        }
+        for y in stride(from: origin.y.truncatingRemainder(dividingBy: step), through: vp.size.height, by: step) {
+            ctx.move(to: CGPoint(x: 0, y: y))
+            ctx.addLine(to: CGPoint(x: vp.size.width, y: y))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
     func drawOverlay(in ctx: CGContext) {
         let vp = viewport
+        drawAlignmentGrid(in: ctx)
+        if imageEdit != nil { drawPictureEdit(in: ctx) }
         defer { if prefs.rulerUnit != .off && !Self.hidesSnapText { drawRulers(in: ctx) } }
         // 追踪痕迹
         for t in shownTraces() { SketchRenderer.drawTrace(t.points, t.color, vp, in: ctx) }
@@ -138,7 +162,17 @@ extension EditorModel {
             ctx.restoreGState()
         }
         guard !pending.isEmpty, let m = mouseScreen else { return }
-        let mw = smart?.point ?? vp.toWorld(m)
+        let aim = smart == nil ? aim(at: m) : nil
+        let mw = smart?.point ?? aim?.point ?? vp.toWorld(m)
+        if let aim, aim.isAttached {
+            // 吸在线、圆或交点上：在落点画个小圈
+            let q = vp.toScreen(aim.point), dot = CGRect(x: q.x - 4.5, y: q.y - 4.5, width: 9, height: 9)
+            ctx.setFillColor(.white)
+            ctx.fillEllipse(in: dot)
+            ctx.setStrokeColor(SketchRenderer.accent.cgColor)
+            ctx.setLineWidth(1.8)
+            ctx.strokeEllipse(in: dot)
+        }
         let g = geometry
         let pts = pending.compactMap { g[$0]?.asPoint }
         ctx.saveGState()

@@ -9,6 +9,11 @@ extension EditorModel {
 
     func mouseDown(at p: CGPoint, clickCount: Int, shift: Bool, command: Bool = false, panning: Bool) {
         EditorModel.current = self
+        if !panning, imageEdit != nil {
+            FieldCommit.flush()
+            drag = .none
+            if pictureDown(p) { return }
+        }
         // 定角弹窗开着：这一下用来挑角标记 / 点，不当作图点击
         if floatingAnglePrompt != nil {
             sheetPick(at: p)
@@ -36,7 +41,7 @@ extension EditorModel {
             animationTimer?.invalidate(); animationTimer = nil
             animationClock?(false)
         }
-        if animating.isEmpty { endContinuousChange() }
+        if animating.isEmpty { endContinuousChange(pressing: true) }
         FieldCommit.flush()
         mouseScreen = p
         press = (p, multi: false, moved: false)
@@ -133,6 +138,12 @@ extension EditorModel {
         // 两次点在不同的地方不算双击
         let near = lastClick.map { $0.distance(to: p) < 6 } ?? true
         lastClick = p
+        if !multi, pointHit == nil, let (poly, key) = polygonHit(at: p) {
+            selection = [poly.id]
+            if clickCount == 2 && near { beginPolygonEdit(poly, key) }
+            drag = .none
+            return
+        }
         if clickCount == 2, near, !multi, pointHit == nil, let id = objHit, case .image(let s)? = sketch[id]?.definition, s.space != nil, let openSpaceFigure {
             selection = [id]
             drag = .none
@@ -316,7 +327,7 @@ extension EditorModel {
     func slide(_ id: UUID, in s: inout Sketch, geometry g: [UUID: Geometry], to mouse: Vec2) {
         switch s[id]?.definition {
         case .pointOnLine(let l, _)?:
-            if let lg = g[l]?.asLine { s[id]?.definition = .pointOnLine(line: l, t: lg.clamp(lg.parameter(of: mouse))) }
+            if let lg = g[l]?.asLine { s[id]?.definition = .pointOnLine(line: l, t: lineParameter(l, line: lg, at: mouse)) }
         case .pointOnCircle(let c, _)?:
             if let (center, _) = g[c]?.asCircle {
                 let d = mouse - center
@@ -342,6 +353,7 @@ extension EditorModel {
     }
 
     func mouseDragged(to p: CGPoint) {
+        if pictureDrag != nil { pictureMove(p); return }
         if floatingAnglePrompt != nil { return }
         mouseScreen = p
         if rotating != nil, case .none = drag { updateDragRotation(to: p); return }
@@ -374,6 +386,10 @@ extension EditorModel {
                 let anchor = handles.compactMap { id -> Vec2? in
                     if case .freePoint(let x, let y)? = base[id]?.definition { return Vec2(x, y) }
                     if case .grid(let g)? = base[id]?.definition, handles.count == 1 { return g.origin }
+                    if case .image(let s)? = base[id]?.definition, s.space == nil, handles.count == 1 {
+                        // 从画面中央拖动时用中心，靠近角拖动时用转过的角。
+                        return (ImageGeom(s).corners + [s.center]).min { $0.distance(to: start) < $1.distance(to: start) }
+                    }
                     return nil
                 }.min { $0.distance(to: start) < $1.distance(to: start) }
                 if let anchor {
@@ -422,14 +438,20 @@ extension EditorModel {
             setSliderValue(id, screenX: p.x)
             recordTraces()
 
-        case .imageCorner(let id, let anchor, _):
-            guard case .image(var spec)? = sketch[id]?.definition else { break }
-            let d = viewport.toWorld(p) - anchor
+        case .imageCorner(let id, let anchor, let base):
+            guard case .image(var spec)? = base[id]?.definition else { break }
+            // 在图片自身的方向上等比缩放，拖动期间对角始终不动。
+            let axis = Vec2(cos(spec.radians), sin(spec.radians))
+            let offset = viewport.toWorld(p) - anchor
+            let d = Vec2(offset.dot(axis), offset.dot(axis.perp))
             let k = max(8 / viewport.scale / min(spec.width, spec.height), abs(d.x) / spec.width, abs(d.y) / spec.height)
             spec.width *= k
             spec.height *= k
-            spec.center = anchor + Vec2(d.x < 0 ? -spec.width : spec.width, d.y < 0 ? -spec.height : spec.height) / 2
-            document.sketch[id]?.definition = .image(spec)
+            spec.center = anchor + (axis * (d.x < 0 ? -spec.width : spec.width) + axis.perp * (d.y < 0 ? -spec.height : spec.height)) / 2
+            var changed = base
+            changed.view = document.sketch.view
+            changed.adjustPicture(id, to: spec)
+            document.sketch = changed
 
         case .solidHandle(let id, let h, let offset, let base):
             // 抖动几个像素不算，免得单击选顶点时改了形状
@@ -490,7 +512,7 @@ extension EditorModel {
             let rect = CGRect(from: start, to: p)
             marquee = rect
             let found = objects(in: rect), now = toggle ? base.symmetricDifference(found) : base.union(found)
-            if now != selection { selection = now } else { canvasChanged.send() }
+            if now != selection { selection = now; orderMarqueePoints() } else { canvasChanged.send() }
 
         case .inkDraw:
             guard var stroke = activeInk else { break }
@@ -562,9 +584,8 @@ extension EditorModel {
     func imageCorners() -> [(id: UUID, point: CGPoint, opposite: Vec2)] {
         guard freeTransform == nil else { return [] }
         return selectedObjects.flatMap { o -> [(id: UUID, point: CGPoint, opposite: Vec2)] in
-            guard case .image(let s) = o.definition, !o.locked else { return [] }
-            let a = s.lo, b = s.hi
-            return [(a, b), (b, a), (Vec2(a.x, b.y), Vec2(b.x, a.y)), (Vec2(b.x, a.y), Vec2(a.x, b.y))].map { (o.id, viewport.toScreen($0.0), $0.1) }
+            guard case .image = o.definition, !o.locked, case .image(let g)? = geometry[o.id] else { return [] }
+            return g.corners.map { (o.id, viewport.toScreen($0), 2 * g.center - $0) }
         }
     }
 
@@ -617,6 +638,7 @@ extension EditorModel {
     // MARK: - 松开与悬停
 
     func mouseUp(at p: CGPoint) {
+        if pictureDrag != nil { pictureUp(p); return }
         if floatingAnglePrompt != nil { return }
         pendingExtend = nil
         defer {
@@ -717,6 +739,7 @@ extension EditorModel {
     }
 
     func mouseMoved(to p: CGPoint?) {
+        if imageEdit != nil { mouseScreen = p; canvasChanged.send(); return }
         mouseScreen = p
         guard let p else {
             hover = nil

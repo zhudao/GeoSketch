@@ -146,8 +146,8 @@ import GeoKernel
     @Test func editRenameDeleteRestoreBuiltins() {
         var s = WorkspaceState()
         let n = s.list.count
-        s.update(common) { $0.tools.append("locus"); $0.name = "我的常用" }
-        #expect(s[common]!.name == "我的常用" && s[common]!.tools.contains("locus") && s.isModified(common))
+        s.update(common) { $0.tools.append("harmonic"); $0.name = "我的常用" }
+        #expect(s[common]!.name == "我的常用" && s[common]!.tools.contains("harmonic") && s.isModified(common))
         let removed = s.delete("builtin.basic")
         #expect(removed && s.list.count == n - 1 && s["builtin.basic"] == nil)
         s.restoreBuiltins()
@@ -162,9 +162,9 @@ import GeoKernel
 
     @Test func lastOneStays() {
         var s = WorkspaceState()
-        for w in s.list.dropLast() { s.delete(w.id) }
+        for w in s.list where w.fixedSections == 0 { s.delete(w.id) }
         let last = s.delete(s.list[0].id)
-        #expect(s.list.count == 1 && !last)
+        #expect(s.list == [.standard] && !last)
     }
 
     @Test func namesStayUnique() {
@@ -204,6 +204,7 @@ import GeoKernel
 
     @Test func hideToolInBuiltinEditsIt() {
         let s = WorkspaceStore(defaults: scratchDefaults())
+        s.currentID = common
         let n = s.all.count
         s.hide(.circle)
         #expect(s.all.count == n && !s.current.contains(.circle) && s.current.contains(.select))

@@ -31,9 +31,11 @@ struct SketchRenderer {
     /// 画到屏幕上的位图时为 true：长直线分块画、网格逐条画，CoreGraphics 只处理线条附近的像素，快很多。
     /// 导出 PDF、SVG 时不能这样（文件里会多出很多裁剪和小路径）
     var raster = false
+    /// 正在编辑的画布：不画圆点的点，画个淡色小点
+    var editing = false
 
     static let accent = RGBA(0.18, 0.52, 1.0)
-    static let labelDefault = RGBA(0.1, 0.1, 0.12)
+    static let labelDefault = RGBA.black
 
     /// 动态文本求值用的上下文
     var evalContext: EvalContext { EvalContext.of(sketch, geometry: geometry) }
@@ -127,25 +129,27 @@ struct SketchRenderer {
         let extra: CGFloat = hovered ? 1 : 0
 
         switch geo {
-        case .image(let a, let b):
-            guard case .image(let spec) = obj.definition else { break }
-            let rect = CGRect(from: viewport.toScreen(a), to: viewport.toScreen(b))
-            if spec.space != nil {
-                ctx.saveGState()
-                ctx.setAlpha((obj.hidden ? 0.3 : 1) * (opacity[obj.id] ?? 1) * spec.opacity)
-                SpaceFigure.draw(spec, in: rect, ctx: ctx)
-                ctx.restoreGState()
-            } else if let img = ImageCache.image(spec.data) {
-                ctx.saveGState()
-                ctx.setAlpha((obj.hidden ? 0.3 : 1) * (opacity[obj.id] ?? 1) * spec.opacity)
+        case .image(let g):
+            let corners = g.corners.map(viewport.toScreen)
+            ctx.saveGState()
+            ctx.setAlpha((obj.hidden ? 0.3 : 1) * (opacity[obj.id] ?? 1) * g.opacity)
+            if case .image(let spec) = obj.definition, spec.space != nil {
+                SpaceFigure.draw(spec, in: CGRect(from: corners[0], to: corners[2]), ctx: ctx)
+            } else if let img = ImageCache.composite(g) {
+                // 将单位正方形映射到图片的实际四角。屏幕、矢量和位图导出共用同一个变换。
+                let a = corners[0], b = corners[1], d = corners[3]
+                ctx.concatenate(CGAffineTransform(a: b.x - a.x, b: b.y - a.y, c: d.x - a.x, d: d.y - a.y, tx: a.x, ty: a.y))
                 ctx.interpolationQuality = .high
-                ctx.drawImage(img, in: rect)
-                ctx.restoreGState()
+                ctx.drawImage(img, in: CGRect(x: 0, y: 0, width: 1, height: 1))
             }
+            ctx.restoreGState()
             if selected || hovered {
                 ctx.setStrokeColor(Self.accent.withAlpha(selected ? 0.8 : 0.4))
                 ctx.setLineWidth(1)
-                ctx.stroke(rect)
+                ctx.beginPath()
+                ctx.addLines(between: corners)
+                ctx.closePath()
+                ctx.strokePath()
             }
 
         case .axes:
@@ -267,7 +271,12 @@ struct SketchRenderer {
                 ctx.fillEllipse(in: CGRect(x: sp.x - r - 4, y: sp.y - r - 4, width: 2 * r + 8, height: 2 * r + 8))
             }
             if !st.showDot {
-                // 不画圆点的点：只在悬停时画个小圈，提示这里可以拖动
+                if editing {
+                    // 编辑时的淡色小点，方便找到和拖动；导出没有
+                    ctx.setFillColor(Self.accent.withAlpha(0.45))
+                    ctx.fillEllipse(in: CGRect(x: sp.x - 2.5, y: sp.y - 2.5, width: 5, height: 5))
+                }
+                // 悬停时画个小圈，提示这里可以拖动
                 if hovered {
                     ctx.setStrokeColor(Self.accent.withAlpha(0.8))
                     ctx.setLineWidth(1.2)
@@ -276,12 +285,12 @@ struct SketchRenderer {
                 break
             }
             let rect = CGRect(x: sp.x - r, y: sp.y - r, width: 2 * r, height: 2 * r)
-            ctx.setFillColor(st.color.cgColor)
+            ctx.setFillColor(st.pointFill(on: sketch.background).cgColor)
             ctx.fillEllipse(in: rect)
-            ctx.setStrokeColor(st.color.darker.cgColor)
+            ctx.setStrokeColor(st.pointOutline.cgColor)
             ctx.setLineWidth(1)
             ctx.strokeEllipse(in: rect)
-            if obj.locked {
+            if obj.locked && !st.hollow {
                 // 固定点：中间画个白点区分
                 ctx.setFillColor(.white)
                 ctx.fillEllipse(in: rect.insetBy(dx: r * 0.55, dy: r * 0.55))
@@ -918,7 +927,22 @@ struct SketchRenderer {
 
     // MARK: 标注
 
+    static func polygonLabels(_ obj: GeoObject, sketch: Sketch, geometry: [UUID: Geometry], viewport vp: Viewport)
+        -> [(key: Int, item: LatexRenderer.Item, rect: CGRect, latex: String)] {
+        guard obj.polygonInfo != nil, let poly = PolygonEdit(sketch, obj.id, geometry) else { return [] }
+        let size = obj.label.fontSize
+        return poly.annotations(scale: vp.scale, font: size).map { label in
+            let item = LatexRenderer.shared.item(label.latex, size: size, color: obj.label.color ?? labelDefault, display: false)
+            let p = vp.toScreen(label.position)
+            let origin = CGPoint(x: p.x - item.size.width / 2, y: p.y - item.size.height / 2)
+            return (label.key, item, CGRect(origin: origin, size: item.size), label.latex)
+        }
+    }
+
     private func drawLabel(_ obj: GeoObject, context: EvalContext, layout: [UUID: CGPoint], in ctx: some DrawingSurface) {
+        for label in Self.polygonLabels(obj, sketch: sketch, geometry: geometry, viewport: viewport) {
+            LatexRenderer.shared.draw(label.item, at: label.rect.origin, in: ctx)
+        }
         guard let (item, origin) = Self.labelPlacement(obj, geometry: geometry, viewport: viewport, context: context, layout: layout) else { return }
         let rect = CGRect(origin: origin, size: item.size)
         if selection.contains(obj.id) || hover == obj.id {
@@ -1249,6 +1273,12 @@ struct SketchRenderer {
                 ob.boxes.append(.init(x: r.minX, y: r.minY, w: r.width, h: r.height))
             }
         }
+        for o in sketch.objects where o.polygonInfo != nil && (!o.hidden || showHidden) {
+            for label in polygonLabels(o, sketch: sketch, geometry: geometry, viewport: vp) {
+                let r = label.rect
+                ob.boxes.append(.init(x: r.minX, y: r.minY, w: r.width, h: r.height))
+            }
+        }
         return LabelLayout.place(requests, around: ob, directions: &directions).mapValues { CGPoint($0) }
     }
 
@@ -1371,11 +1401,13 @@ struct SketchRenderer {
             case .slider(let sg):
                 let (p0, len) = Self.sliderTrack(sg, viewport)
                 add(CGRect(x: p0.x - 8, y: p0.y - 8, width: len + 16, height: 34))
-            case .image(let a, let b):
-                var r = CGRect(from: viewport.toScreen(a), to: viewport.toScreen(b))
+            case .image(let g):
                 // 三维场景的顶点名、轴名会伸出图的范围
-                if case .image(let s) = obj.definition, s.space != nil { r = r.insetBy(dx: -22, dy: -20) }
-                add(r)
+                if case .image(let s) = obj.definition, s.space != nil {
+                    add(CGRect(from: viewport.toScreen(s.lo), to: viewport.toScreen(s.hi)).insetBy(dx: -22, dy: -20))
+                } else {
+                    for p in g.corners { add(CGRect(origin: viewport.toScreen(p), size: .zero)) }
+                }
             case .ink(let pts):
                 let hl: Bool = { if case .ink(let s) = obj.definition { return s.highlighter }; return false }()
                 let pad = CGFloat(Self.inkStrokeWidth(obj.style, highlighter: hl) / 2 + 1)
@@ -1445,6 +1477,7 @@ struct SketchRenderer {
                 }
             case .text, .undefined: break
             }
+            for label in Self.polygonLabels(obj, sketch: sketch, geometry: geometry, viewport: viewport) { add(label.rect) }
             if let lr = Self.labelRect(obj, geometry: geometry, viewport: viewport, context: context, layout: layout) { add(lr) }
         }
         return rect
@@ -1527,7 +1560,7 @@ struct SketchRenderer {
             case .polyline(let runs)?: PolylineExtent.core(runs).forEach(add)
             case .slider(let sg)?: add(sg.position)
             case .button(let bg)?: add(bg.position)
-            case .image(let a, let b)?: add(a); add(b)
+            case .image(let g)?: g.corners.forEach(add)
             case .ink(let pts)?: pts.forEach(add)
             case .iterationCopies(let ig)?:
                 func addGeom(_ g: Geometry) {

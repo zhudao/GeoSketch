@@ -45,6 +45,7 @@ extension EditorModel {
     }
 
     func cancelSession() {
+        if imageEdit != nil { finishPictureTool() }
         steps = []
         if let start = sessionStart { registerUndo(from: start, action: "新建点") }
         sessionStart = nil
@@ -56,47 +57,77 @@ extension EditorModel {
         activeInk = nil
     }
 
-    /// 在曲线 c 上离 w 最近的地方新建一个点
-    private func addPoint(on c: UUID, at w: Vec2) -> UUID? {
+    /// 在曲线 c 上离 w 最近的点
+    func nearest(on c: UUID, to w: Vec2) -> (point: Vec2, definition: Definition)? {
         switch geometry[c] {
         case .line(let l)?:
-            return document.sketch.add(.pointOnLine(line: c, t: l.clamp(l.parameter(of: w))))
-        case .circle(let center, _)?:
-            let d = w - center
-            return document.sketch.add(.pointOnCircle(circle: c, angle: atan2(d.y, d.x)))
+            let t = lineParameter(c, line: l, at: w)
+            return (l.point(at: t), .pointOnLine(line: c, t: t))
+        case .circle(let center, let r)?:
+            let d = w - center, a = atan2(d.y, d.x)
+            return (center + Vec2(cos(a), sin(a)) * r, .pointOnCircle(circle: c, angle: a))
         case let geo?:
-            return closestOnCurve(geo, to: w, viewport).map { document.sketch.add(.pointOnCurve(curve: c, t: $0.t)) }
+            return closestOnCurve(geo, to: w, viewport).map { ($0.point, .pointOnCurve(curve: c, t: $0.t)) }
         default: return nil
         }
     }
 
+    /// 现在点下去，点会落在哪、怎么建。预览和真正建点都用它，看到的就是点下去的结果
+    struct Landing {
+        enum Kind { case existing(UUID), smart(SmartSnap.Result), attached(Definition), free }
+        var kind: Kind
+        var point: Vec2
+        /// 贴在线、圆、交点或立体的棱上
+        var isAttached: Bool { if case .attached = kind { return true }; return false }
+    }
+
+    /// 先后：已有的点 → 智能吸附 → 交点 → 线、圆、曲线 → 立体的棱和侧面 → 网格、对齐
+    func landing(at p: CGPoint) -> Landing {
+        if let id = hitTest(p, kinds: [.point]), let q = geometry[id]?.asPoint { return Landing(kind: .existing(id), point: q) }
+        if let m = smartResult(at: p) { return Landing(kind: .smart(m), point: m.point) }
+        let w = viewport.toWorld(p)
+        // 按住“暂停吸附”键：指哪落哪
+        if snapPaused { return Landing(kind: .free, point: w) }
+        let k = prefs.snapStrength * Self.snapScale   // 范围和拖动点时一样（attachTarget）
+        let curves = curvesNear(p, tolerance: 10 * k)
+        if curves.count >= 2, let (a, b, br) = nearestIntersection(curves, to: p, tolerance: 12 * k),
+           let ga = geometry[a], let gb = geometry[b], let q = GeoMath.intersections(ga, gb)[br] {
+            return Landing(kind: .attached(.intersection(a: a, b: b, branch: br)), point: q)
+        }
+        if let c = curves.first, let n = nearest(on: c, to: w) { return Landing(kind: .attached(n.definition), point: n.point) }
+        // 立体图形的棱上取点；圆柱 / 圆锥 / 圆台的底面圆周、轮廓母线上取点
+        let onSolid = solidEdgeNear(p).map { Definition.solidEdgePoint(solid: $0.0, i: $0.1, j: $0.2, t: $0.3) }
+            ?? solidSurfaceNear(p).map { Definition.solidSurfacePoint(solid: $0.0, angle: $0.1, t: $0.2) }
+        if let onSolid {
+            var s = sketch
+            let id = s.add(onSolid)
+            return Landing(kind: .attached(onSolid), point: Solver.evaluate(s)[id]?.asPoint ?? w)
+        }
+        return Landing(kind: .free, point: snap(w).point)
+    }
+
     /// 取得一个点：命中已有点，或在交点 / 线上 / 空白处新建
     private func resolvePoint(at p: CGPoint) -> UUID {
-        if let id = hitTest(p, kinds: [.point]) { return id }
-        if let m = smartResult(at: p) {
+        let l = landing(at: p)
+        switch l.kind {
+        case .existing(let id): return id
+        case .attached(let def): return document.sketch.add(def)
+        case .free: return document.sketch.add(.freePoint(x: l.point.x, y: l.point.y))
+        case .smart(let m):
             // iPad 上吸附一直开着：方向只对齐位置，不然点会在不知情时被限制在一条线上
             if prefs.smartRelations, !(Self.alwaysSmart && Self.isDirection(m)) {
                 return SmartSnap.apply(m.recipe, at: m.point, curve: m.curve, to: &document.sketch)
             }
-            if let c = m.curve, let id = addPoint(on: c, at: m.point) { return id }   // 和直接点在曲线上一样
+            if let c = m.curve, let n = nearest(on: c, to: m.point) { return document.sketch.add(n.definition) }   // 和直接点在曲线上一样
             return document.sketch.add(.freePoint(x: m.point.x, y: m.point.y))
         }
-        let curves = curvesNear(p)
-        if curves.count >= 2, let (a, b, br) = nearestIntersection(curves, to: p, tolerance: 10) {
-            return document.sketch.add(.intersection(a: a, b: b, branch: br))
-        }
-        let w = viewport.toWorld(p)
-        if let c = curves.first, let id = addPoint(on: c, at: w) { return id }
-        // 立体图形的棱上取点
-        if let (sid, i, j, t) = solidEdgeNear(p) {
-            return document.sketch.add(.solidEdgePoint(solid: sid, i: i, j: j, t: t))
-        }
-        // 圆柱 / 圆锥 / 圆台的底面圆周、轮廓母线上取点
-        if let (sid, a, t) = solidSurfaceNear(p) {
-            return document.sketch.add(.solidSurfacePoint(solid: sid, angle: a, t: t))
-        }
-        let s = snap(w).point
-        return document.sketch.add(.freePoint(x: s.x, y: s.y))
+    }
+
+    /// 选了第一个点以后，下一下一定是取点的工具：预览跟着落点走
+    private static let aimingTools: Set<Tool> = [.segment, .line, .ray, .vector, .circle, .circle3, .arc, .ellipse, .hyperbola, .polygon,
+                                                 .midpoint, .perpBisector]
+    func aim(at p: CGPoint) -> Landing? {
+        Self.aimingTools.contains(tool) && !pending.isEmpty ? landing(at: p) : nil
     }
 
     /// 鼠标所指的立体图形的棱的两个端点
@@ -248,7 +279,53 @@ extension EditorModel {
         finishSession(action, created: id)
     }
 
-    func toolClick(at p: CGPoint) {
+    func pointPairDefinition(_ t: Tool, _ a: UUID, _ b: UUID) -> Definition {
+        switch t {
+        case .segment: .lineThrough(a: a, b: b, kind: .segment)
+        case .line: .lineThrough(a: a, b: b, kind: .line)
+        case .ray: .lineThrough(a: a, b: b, kind: .ray)
+        case .vector: .lineThrough(a: a, b: b, kind: .vector)
+        case .circle: .circle(center: a, through: b)
+        case .midpoint: .midpoint(a: a, b: b)
+        default: .perpendicularBisector(a: a, b: b)
+        }
+    }
+
+    func harmonicConstruction(_ a: UUID, _ b: UUID, _ c: UUID, lines: Bool) -> (Definition, String) {
+        lines ? (.harmonicLine(a: a, b: b, c: c), "调和线") : (.harmonicPoint(a: a, b: b, c: c), "调和点")
+    }
+
+    func harmonicWarning(_ id: UUID, lines: Bool) -> String? {
+        guard case .undefined? = geometry[id] else { return nil }
+        return lines ? "这三条线作不出调和线（要有两条相交，或三条都平行）"
+                     : "C 在 AB 的中点（或 A、B 重合），调和点在无穷远，暂时不画；拖动 C 就会出现"
+    }
+
+    func requestAngle(vertex: UUID, side: UUID) {
+        sheetPickPoints = []
+        activeSheet = .valuePrompt(.angle(side: side, vertex: vertex))
+    }
+
+    func intersectionCandidates(_ a: UUID, _ b: UUID) -> [Vec2?] {
+        GeoMath.intersections(geometry[a] ?? .undefined, geometry[b] ?? .undefined)
+    }
+
+    /// 立体的垂足按空间位置算，画在投影上。
+    func pointLineDefinition(_ t: Tool, line: UUID, point: UUID, in s: inout Sketch) -> Definition? {
+        guard t == .perpendicular else { return .parallel(line: line, point: point) }
+        if case .lineThrough(let a, let b, _)? = s[line]?.definition,
+           let p = space[point], let x = space[a], let y = space[b], p.solid == x.solid, p.solid == y.solid {
+            guard let u = GeoMath.footParameter(p.p, x.p, y.p),
+                  let pa = geometry[a]?.asPoint, let pb = geometry[b]?.asPoint, let q = geometry[point]?.asPoint,
+                  Vec2.lerp(pa, pb, u).distance(to: q) > 1e-9 else { return nil }
+            let def = Definition.footPoint(p: point, a: a, b: b)
+            let foot = s.objects.first { $0.definition == def }?.id ?? s.add(def)
+            return .lineThrough(a: point, b: foot, kind: .segment)
+        }
+        return .perpendicular(line: line, point: point)
+    }
+
+    func toolClick(at p: CGPoint, using input: UUID? = nil, feature: FunctionPointKind? = nil) {
         pending = pending.filter { sketch.contains($0) }
         // 每次点击单独记一步撤销：多点了一个点，⌘Z 只会撤掉这个点，不会连带上一个图形
         sessionStart = document.sketch
@@ -262,7 +339,7 @@ extension EditorModel {
                 steps.append(Step(pending: pendingBefore, sources: sourcesBefore, before: before, after: document.sketch.objects))
             }
         }
-        if createTriangleCircle(at: p) { return }
+        if input == nil, createTriangleCircle(at: p) { return }
         switch tool {
         case .select, .ink, .freeTransform:
             break
@@ -279,31 +356,21 @@ extension EditorModel {
             finishSession("新建点", created: id)
 
         case .segment, .line, .ray, .vector, .circle, .midpoint, .perpBisector:
-            if pending.isEmpty, tool == .midpoint || tool == .perpBisector,
+            if input == nil, pending.isEmpty, tool == .midpoint || tool == .perpBisector,
                hitTest(p, kinds: [.point]) == nil,
                let (a, b) = segmentEnds(at: p) {
-                create(tool == .midpoint ? .midpoint(a: a, b: b) : .perpendicularBisector(a: a, b: b), action: tool.title)
+                create(pointPairDefinition(tool, a, b), action: tool.title)
                 return
             }
-            let isNew = !sketch.contains(hitTest(p, kinds: [.point]) ?? UUID())
-            let id = resolvePoint(at: p)
+            let isNew = input == nil && !sketch.contains(hitTest(p, kinds: [.point]) ?? UUID())
+            let id = input ?? resolvePoint(at: p)
             if pending.last == id { return }
             pending.append(id)
             if pending.count == 2 {
                 let (a, b) = (pending[0], pending[1])
                 // 向量的终点是新建的点时不画圆点（箭头已经标出终点），仍然可以拖动箭头尖
                 if tool == .vector, isNew { document.sketch[b]?.style.showDot = false }
-                let def: Definition
-                switch tool {
-                case .segment: def = .lineThrough(a: a, b: b, kind: .segment)
-                case .line: def = .lineThrough(a: a, b: b, kind: .line)
-                case .ray: def = .lineThrough(a: a, b: b, kind: .ray)
-                case .vector: def = .lineThrough(a: a, b: b, kind: .vector)
-                case .circle: def = .circle(center: a, through: b)
-                case .midpoint: def = .midpoint(a: a, b: b)
-                default: def = .perpendicularBisector(a: a, b: b)
-                }
-                create(def, action: tool.title)
+                create(pointPairDefinition(tool, a, b), action: tool.title)
             }
 
         case .harmonic:
@@ -320,12 +387,9 @@ extension EditorModel {
             pending.append(id)
             if pending.count == 3 {
                 let (a, b, c) = (pending[0], pending[1], pending[2])
-                pending = []
-                create(lines ? .harmonicLine(a: a, b: b, c: c) : .harmonicPoint(a: a, b: b, c: c), action: lines ? "调和线" : "调和点")
-                if case .undefined? = geometry[selection.first ?? UUID()] {
-                    status.message = lines ? "这三条线作不出调和线（要有两条相交，或三条都平行）"
-                                           : "C 在 AB 的中点（或 A、B 重合），调和点在无穷远，暂时不画；拖动 C 就会出现"
-                }
+                let (def, action) = harmonicConstruction(a, b, c, lines: lines)
+                create(def, action: action)
+                if let id = selection.first, let warning = harmonicWarning(id, lines: lines) { status.message = warning }
             }
 
         case .arc, .ellipse, .hyperbola:
@@ -442,8 +506,7 @@ extension EditorModel {
             if pending.count == 2 {
                 let (v, a) = (pending[0], pending[1])
                 pending = []
-                sheetPickPoints = []
-                activeSheet = .valuePrompt(.angle(side: a, vertex: v))
+                requestAngle(vertex: v, side: a)
             }
 
         case .compass:
@@ -460,14 +523,14 @@ extension EditorModel {
             }
 
         case .functionPoints:
-            guard let fid = hitTest(p, kinds: [.function]), case .function(let f)? = geometry[fid], f.isGraph else {
+            guard let fid = input ?? hitTest(p, kinds: [.function]), case .function(let f)? = geometry[fid], f.isGraph else {
                 status.message = "请单击一个函数图像 y = f(x)"
                 return
             }
             let lo = viewport.worldMin.x, hi = viewport.worldMax.x
             var made: [UUID] = []
             var counts: [String] = []
-            for kind in FunctionPointKind.allCases {
+            for kind in FunctionPointKind.allCases where feature == nil || feature == kind {
                 let pts = FunctionFeatures.points(f, kind)
                 var n = 0
                 for (i, q) in pts.enumerated() where q.x >= lo && q.x <= hi && n < 12 {
@@ -601,7 +664,7 @@ extension EditorModel {
             }
 
         case .circle3, .angleBisector, .angleMark:
-            let id = resolvePoint(at: p)
+            let id = input ?? resolvePoint(at: p)
             if pending.contains(id) { return }
             pending.append(id)
             if pending.count == 3 {
@@ -613,7 +676,7 @@ extension EditorModel {
                 default: def = .angleMark(a: a, vertex: b, c: c, radius: 20)
                 }
                 if tool == .angleMark {
-                    let id = document.sketch.add(def, label: LabelSpec(visible: false, offset: .zero, fontSize: 14))
+                    let id = document.sketch.add(def, label: LabelSpec(visible: false, offset: .zero, fontSize: LabelSpec.angleSize))
                     finishSession(tool.title, created: id)
                 } else {
                     create(def, action: tool.title)
@@ -621,7 +684,7 @@ extension EditorModel {
             }
 
         case .polygon:
-            let id = resolvePoint(at: p)
+            let id = input ?? resolvePoint(at: p)
             if pending.count >= 3 && id == pending[0] {
                 // 同时生成各条边（独立线段，可用于后续作图：垂线、交点等）
                 let pts = pending
@@ -661,7 +724,7 @@ extension EditorModel {
             let first = pending[0]
             let curve: UUID, point: UUID
             if sketch[first]?.kind == .point {
-                guard let c = hitTest(p, kinds: curveKinds) else {
+                guard let c = input ?? hitTest(p, kinds: curveKinds) else {
                     status.message = "请选择曲线：圆、圆弧、圆锥曲线、函数图像或参数曲线"
                     return
                 }
@@ -680,15 +743,15 @@ extension EditorModel {
                     return
                 }
             }
-            guard let c = hitTest(p, kinds: [.line, .circle, .conic, .arc, .function]), !pending.contains(c) else { return }
+            guard let c = input ?? hitTest(p, kinds: [.line, .circle, .conic, .arc, .function]), !pending.contains(c) else { return }
             pending.append(c)
             if pending.count == 2 {
                 let (a, b) = (pending[0], pending[1])
-                let cands = GeoMath.intersections(geometry[a] ?? .undefined, geometry[b] ?? .undefined)
+                let cands = intersectionCandidates(a, b)
                 let vp = viewport
                 let near = cands.enumerated().compactMap { i, pt in pt.map { (i, vp.toScreen($0).distance(to: p)) } }
                     .filter { $0.1 <= 15 }.min { $0.1 < $1.1 }
-                var branches = near.map { [$0.0] } ?? cands.indices.filter { cands[$0] != nil }
+                var branches = (input == nil ? near : nil).map { [$0.0] } ?? cands.indices.filter { cands[$0] != nil }
                 if branches.isEmpty {
                     branches = [0]
                     status.message = "这两个对象目前没有交点，交点会在相交时出现"
@@ -704,28 +767,20 @@ extension EditorModel {
             if !hasLine, hitTest(p, kinds: [.point]) == nil, let l = lineOrSolidEdge(at: p) {
                 pending.append(l)
             } else if !hasPoint {
-                pending.append(resolvePoint(at: p))
+                pending.append(input ?? resolvePoint(at: p))
             }
             if let l = pending.first(where: { sketch[$0]?.kind == .line }),
                let pt = pending.first(where: { sketch[$0]?.kind == .point }) {
-                // 立体上：作空间里的垂线段（图上的直角不是真的直角）
-                if tool == .perpendicular, case .lineThrough(let a, let b, _)? = sketch[l]?.definition,
-                   let sid = space[pt]?.solid, space[a]?.solid == sid, space[b]?.solid == sid {
-                    let foot = document.sketch.objects.first { $0.definition == .footPoint(p: pt, a: a, b: b) }?.id
-                        ?? document.sketch.add(.footPoint(p: pt, a: a, b: b))
-                    if let f = geometry[foot]?.asPoint, let q = geometry[pt]?.asPoint, f.distance(to: q) > 1e-9 {
-                        create(.lineThrough(a: pt, b: foot, kind: .segment), action: tool.title)
-                    } else {
-                        // 点就在线上：没有垂线段
-                        if let start = sessionStart { document.sketch = start }
-                        sessionStart = nil
-                        pending = []
-                        status.message = "这个点在这条棱上，空间里过它的垂线不止一条"
-                    }
+                var s = sketch
+                guard let def = pointLineDefinition(tool, line: l, point: pt, in: &s) else {
+                    if let start = sessionStart { document.sketch = start }
+                    sessionStart = nil
+                    pending = []
+                    status.message = "这个点在这条棱上，空间里过它的垂线不止一条"
                     return
                 }
-                create(tool == .perpendicular ? .perpendicular(line: l, point: pt) : .parallel(line: l, point: pt),
-                       action: tool.title)
+                if s.objects.count != sketch.objects.count { document.sketch = s }
+                create(def, action: tool.title)
             }
 
         case .text:

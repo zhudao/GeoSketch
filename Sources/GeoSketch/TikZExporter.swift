@@ -84,7 +84,7 @@ struct TikZExporter {
     /// 导出 TikZ / CeTZ 窗口用的设置。percent 100 与导出的 PDF 一样大；only：只画这些对象
     static func sheet(_ editor: EditorModel, percent: Double, documentFont: Bool, only: Set<UUID>? = nil) -> TikZExporter? {
         let buttons = editor.settings.value.exportButtons
-        let sketch = editor.sketch.showing(only: only)
+        let sketch = editor.exportSketch.showing(only: only)
         let r = SketchRenderer(sketch: sketch, geometry: editor.geometry, viewport: editor.viewport, showInk: editor.showInk, showButtons: buttons)
         guard let rect = exportRect(r) else { return nil }
         var opt = Options(settings: editor.settings)
@@ -111,7 +111,7 @@ struct TikZExporter {
         opt.ee = .init(line: prefs.wsdLineWidth, label: prefs.eeLabelSize)
         opt.background = prefs.exportBackground
         opt.documentFontSize = documentFont
-        let r = SketchRenderer(sketch: editor.sketch.showing(only: only), geometry: editor.geometry, viewport: vp, showInk: editor.showInk, showButtons: prefs.exportButtons)
+        let r = SketchRenderer(sketch: editor.exportSketch.showing(only: only), geometry: editor.geometry, viewport: vp, showInk: editor.showInk, showButtons: prefs.exportButtons)
         guard let rect = exportRect(r) else { return nil }
         return TikZExporter(sketch: r.sketch, geometry: r.geometry, viewport: vp, rect: rect, options: opt,
                             showInk: editor.showInk, showButtons: prefs.exportButtons).export()
@@ -172,6 +172,10 @@ struct TikZExporter {
         var labelLines: [String] = []
         let layout = SketchRenderer.autoLayout(sketch: sketch, geometry: geometry, viewport: viewport, context: context)
         for obj in objs {
+            for mark in SketchRenderer.polygonLabels(obj, sketch: sketch, geometry: geometry, viewport: viewport) {
+                labelLines.append(node(mark.latex, at: mark.rect.origin, size: mark.rect.size, fontSize: obj.label.fontSize,
+                                       color: obj.label.color ?? SketchRenderer.labelDefault, out: out))
+            }
             if let l = label(obj, out: out, context: context, layout: layout) { labelLines.append(l) }
         }
 
@@ -357,9 +361,9 @@ struct TikZExporter {
         func ref(_ id: UUID, _ fallback: Vec2) -> String { coord[id].map { "(\($0))" } ?? pt(fallback) }
 
         switch geo {
-        case .image(let a, let b):
+        case .image:
             if case .image(let spec) = obj.definition, spec.space != nil,
-               let (r, shift) = SpaceFigure.renderer(spec, in: CGRect(from: vp.toScreen(a), to: vp.toScreen(b))) {
+               let (r, shift) = SpaceFigure.renderer(spec, in: CGRect(from: vp.toScreen(spec.lo), to: vp.toScreen(spec.hi))) {
                 func at(_ p: CGPoint) -> String { pt(vp.toWorld(p)) }
                 for line in SpaceExportCore.tikzBody(r, prefix: "S\(obj.id.uuidString.prefix(4))-", ee: options.ee == nil ? nil : { self.color($0, out) }, xy: { at(CGPoint(x: $0.x + shift.x, y: $0.y + shift.y)) }) { out.add(line) }
                 break
@@ -465,8 +469,11 @@ struct TikZExporter {
             guard st.showDot else { return }
             let r = st.pointSize
             let name = ref(obj.id, p)
-            out.add("\\filldraw[fill=\(color(st.color, out)), draw=\(color(st.color.darker, out)), line width=\(bp(1))\(options.ee == nil ? "" : ", ee point=\(num(r))")] \(name) circle[radius=\(bp(r))];")
-            if obj.locked, options.ee == nil {
+            // EE 原生点只有一种颜色。空心或自选外圈用可编辑圆，普通点保留原生点。
+            let native = options.ee != nil && !st.hollow && st.pointOutline == .black
+            let marker = native ? ", ee point=\(num(r))" : ""
+            out.add("\\filldraw[fill=\(color(st.pointFill(on: sketch.background), out)), draw=\(color(st.pointOutline, out)), line width=\(bp(1))\(marker)] \(name) circle[radius=\(bp(r))];")
+            if obj.locked, !st.hollow, options.ee == nil {
                 out.add("\\fill[white] \(name) circle[radius=\(bp(r * 0.45))];")
             }
 

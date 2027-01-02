@@ -75,14 +75,27 @@ final class SpaceCanvasNSView: NSView, NSMenuItemValidation {
     }
     override func mouseUp(with e: NSEvent) { editor.mouseUp(at: point(e)); updateCursor() }
 
+    private var rightPress: CGPoint?
     override func rightMouseDown(with e: NSEvent) {
+        rightPress = nil
         window?.makeFirstResponder(self)
         // 作图途中右键退回一步；否则右键拖动平移
         if editor.tool != .select, editor.stepBack() { return }
+        rightPress = point(e)
         editor.mouseDown(at: point(e), right: true)
     }
-    override func rightMouseDragged(with e: NSEvent) { editor.mouseDragged(to: point(e)) }
-    override func rightMouseUp(with e: NSEvent) { editor.mouseUp(at: point(e)) }
+    override func rightMouseDragged(with e: NSEvent) {
+        let p = point(e)
+        if let start = rightPress, hypot(start.x - p.x, start.y - p.y) < 4 { return }
+        rightPress = nil
+        editor.mouseDragged(to: p)
+    }
+    override func rightMouseUp(with e: NSEvent) {
+        editor.mouseUp(at: point(e))
+        guard let p = rightPress else { return }
+        rightPress = nil
+        NSMenu.popUpContextMenu(NSMenu(entries: editor.contextMenu(at: p)), with: e, for: self)
+    }
     override func otherMouseDown(with e: NSEvent) { editor.mouseDown(at: point(e), panning: true) }
     override func otherMouseDragged(with e: NSEvent) { editor.mouseDragged(to: point(e)) }
     override func otherMouseUp(with e: NSEvent) { editor.mouseUp(at: point(e)) }
@@ -117,7 +130,11 @@ final class SpaceCanvasNSView: NSView, NSMenuItemValidation {
 
     override func keyDown(with e: NSEvent) {
         if e.keyCode == 49 { spaceDown = true; updateCursor(); return }          // 空格：按住拖动平移
-        if e.keyCode == 53 { editor.cancelSession(); return }                    // Esc
+        if e.keyCode == 53 {                                                     // Esc：手上没事了才退出“只看画布”
+            if BoardPanels.shared.bare, editor.tool == .select, editor.selection.isEmpty, editor.pending.isEmpty { BoardPanels.shared.toggleBare() }
+            else { editor.cancelSession() }
+            return
+        }
         if e.keyCode == 51 || e.keyCode == 117 { editor.deleteSelection(); return }
         if e.modifierFlags.intersection([.command, .control, .option]).isEmpty,
            let ch = e.charactersIgnoringModifiers?.lowercased(),

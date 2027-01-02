@@ -46,6 +46,7 @@ import GeoKernel
         let store = PluginStore.shared, before = (store.mine.tools, store.currentID)
         let ws = WorkspaceStore.shared, w0 = (ws.state, ws.currentID)
         defer { store.changeMine { $0 = before.0 }; store.currentID = before.1; ws.replace(w0.0, current: w0.1) }
+        ws.currentID = ToolWorkspace.common.id   // 标准模式里放进“自选”，不单独成栏
         store.changeMine { $0 = [circum] }
         store.currentID = circum.id
         let e = try makeEditor("P = (-3, 0)")
@@ -199,7 +200,9 @@ import GeoKernel
 
     /// 装、停用、移除：工具栏、快捷键、设置都跟着走
     @Test func installingAPlugin() throws {
-        let store = PluginStore.shared, ws = WorkspaceStore.shared, st = SettingsStore.shared, keys = ShortcutStore.shared
+        let store = PluginStore.shared, ws = WorkspaceStore.shared, st = SettingsStore.shared, keys = ShortcutStore.shared, used = ws.currentID
+        defer { ws.currentID = used }
+        ws.currentID = ToolWorkspace.common.id
         let before = (store.currentID, ws.state, ws.currentID, st.value, keys.overrides)
         defer {
             for id in ["test.p"] { store.remove(id) }
@@ -214,11 +217,16 @@ import GeoKernel
         let e = try makeEditor("P = (0, 0)"), raw = Tool.plugin("test.t").rawValue
         let plan = try PluginPlan(p.file())
         #expect(plan.replacing == nil && plan.changes.count == 6, "\(plan.changes)")
-        #expect(plan.changes.contains { $0.contains("16 → 21") } && plan.changes.contains { $0.contains("实线 → 虚线") } && plan.changes.contains { $0.contains("测试工作区") } && !plan.changes.contains { $0.contains("自动回到选择") })
+        #expect(plan.changes.contains { $0.contains("20 → 21") } && plan.changes.contains { $0.contains("实线 → 虚线") } && plan.changes.contains { $0.contains("测试工作区") } && !plan.changes.contains { $0.contains("自动回到选择") })
         // 只装工具
         _ = try plan.install(into: e, preset: false)
         #expect(e.tool == .plugin("test.t") && st.value == before.3 && ws.currentID == before.2 && ws.current.tools.contains(raw) && ws.state["builtin.all"]!.tools.contains(raw))
         #expect(ws.current.layout.last?.name == "测试" && ws.current.layout.last?.groups.count == 2)
+        // 标准模式：进“自选”，固定的部分不动；一个插件最多占四格
+        ws.currentID = ToolWorkspace.standard.id
+        ws.show(["test.t", "test.u"])
+        #expect(ws.current.layout.dropLast() == ToolWorkspace.standard.layout.dropLast() && ws.current.layout.last!.groups.suffix(2) == [[raw], [Tool.plugin("test.u").rawValue]])
+        ws.currentID = ToolWorkspace.common.id
         #expect(keys.combo(.plugin("test.t")) == KeyCombo("9", [.shift, .command]) && keys.combo(.plugin("test.u")) == nil && keys.combo(.select) == KeyCombo("v"))
         #expect(keys.assign(KeyCombo("7", [.shift, .command]), to: .tool(.plugin("test.u"))) == .done)
         // 停用：按钮、快捷键没了，位置和设过的快捷键留着
@@ -261,7 +269,7 @@ import GeoKernel
 
     #if os(macOS)
     /// 用一个假的 App 和安装包走一遍：核对、换掉、旧的移走
-    @Test func installerReplacesTheApp() throws {
+    @Test nonisolated func installerReplacesTheApp() throws {
         let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent("geosketch-update-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: dir) }
         func run(_ t: String, _ a: [String]) throws { let p = Process(); p.executableURL = URL(fileURLWithPath: t); p.arguments = a; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; try p.run(); p.waitUntilExit(); #expect(p.terminationStatus == 0) }
